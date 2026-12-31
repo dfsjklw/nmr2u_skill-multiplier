@@ -37,6 +37,8 @@ static void* g_self = nullptr;
 static bool g_on = false;
 static Settings g_settings;
 static int g_reapplyCount = 0;
+static ULONGLONG g_nextTick = 0;
+static ULONGLONG g_nextDiscover = 0;
 
 static std::set<uint64_t> g_seenSkillAssets;
 static std::map<uint64_t, std::string> g_skillCdoNames;  // CDO FName -> "Default__GE_*"
@@ -154,56 +156,13 @@ static void Log(const std::string& s) {
     if (g_api && g_self) g_api->log(g_self, s.c_str());
 }
 
-static void DiscoverSkillCdoNames() {
-    const uint64_t skillDataCls = N("KPassiveSkillData");
-    std::vector<uint64_t> newAssetNames;
+struct FoundCdo {
+    void* obj;
+    int objIndex;
+    std::string name;
+};
 
-    // Only read raw FNames inside GUObjectArray iteration; never invoke NameText/StaticLoadObject here.
-    Each([&](void* o, int) {
-        if (At<int>(o, off::ObjectFlags) & 0x10) return;
-        if (ClassOf(o) != skillDataCls) return;
-        const RawByteArray& effects = At<RawByteArray>(o, kSkillAppliedEffects);
-        if (!effects.data || effects.num <= 0 || effects.num > 64) return;
-        for (int i = 0; i < effects.num; ++i) {
-            const uint64_t assetName = At<uint64_t>(effects.data + size_t(i) * kSoftClassPtrSize, kSoftClassAssetName);
-            if (!assetName) continue;
-            if (g_seenSkillAssets.insert(assetName).second) newAssetNames.push_back(assetName);
-        }
-    });
-
-    for (uint64_t assetName : newAssetNames) {
-        std::string name = NameText(assetName);
-        if (name.empty()) continue;
-        if (name.size() < 2 || name.compare(name.size() - 2, 2, "_C") != 0) name += "_C";
-        const std::string cdoName = "Default__" + name;
-        const uint64_t cdoHash = N(cdoName.c_str());
-        if (cdoHash) g_skillCdoNames.try_emplace(cdoHash, cdoName);
-    }
-}
-
-static bool SyncCdos(bool restoreOnly) {
-    // Prune dead CDOs
-    for (auto it = g_trackedCdos.begin(); it != g_trackedCdos.end();) {
-        if (Object(it->second.objIndex) != it->first)
-            it = g_trackedCdos.erase(it);
-        else
-            ++it;
-    }
-
-    if (g_skillCdoNames.empty()) return false;
-
-    struct FoundCdo {
-        void* obj;
-        int objIndex;
-        std::string name;
-    };
-    std::vector<FoundCdo> found;
-    Each([&](void* o, int idx) {
-        if (!(At<int>(o, off::ObjectFlags) & 0x10)) return;
-        const auto it = g_skillCdoNames.find(NameOf(o));
-        if (it != g_skillCdoNames.end()) found.push_back({o, idx, it->second});
-    });
-
+static bool ApplyCdos(const std::vector<FoundCdo>& found, bool restoreOnly) {
     bool anyChanged = false;
     auto readMeta = [](const char* m, std::string& ownerOut, std::string& attrOut) {
         const RawFString& rawName = At<RawFString>(const_cast<char*>(m), kModAttrName);
@@ -218,19 +177,27 @@ static bool SyncCdos(bool restoreOnly) {
     for (const auto& fc : found) {
         auto [it, fresh] = g_trackedCdos.try_emplace(fc.obj);
         if (fresh) it->second.Snapshot(static_cast<char*>(fc.obj), fc.objIndex, fc.name, readMeta);
-        const bool ch =
-            restoreOnly ? it->second.Restore(static_cast<char*>(fc.obj)) : it->second.Apply(static_cast<char*>(fc.obj), g_settings);
+        const bool ch = restoreOnly ? it->second.Restore(static_cast<char*>(fc.obj))
+                                    : it->second.Apply(static_cast<char*>(fc.obj), g_settings);
         if (fresh || ch) anyChanged = true;
     }
     return anyChanged;
 }
 
-static bool ReapplyMismatchedActiveEffects() {
-    if (!g_api || g_api->joined()) return false;  // Host/server authoritative only
-    if (g_trackedCdos.empty()) return false;
+static void RestoreTrackedCdos() {
+    for (auto it = g_trackedCdos.begin(); it != g_trackedCdos.end();) {
+        if (Object(it->second.objIndex) != it->first) {
+            it = g_trackedCdos.erase(it);
+            continue;
+        }
+        it->second.Restore(static_cast<char*>(it->first));
+        ++it;
+    }
+}
 
-    const uint64_t ascCls = N("AbilitySystemComponent");
-    void* const playerVt = Base() + off::CharVt;
+static bool ReapplyOnAscs(const std::vector<void*>& playerAscs) {
+    if (!g_api || g_api->joined()) return false;  // Host/server authoritative only
+    if (g_trackedCdos.empty() || playerAscs.empty()) return false;
 
     struct ReapplyItem {
         void* asc;
@@ -241,14 +208,9 @@ static bool ReapplyMismatchedActiveEffects() {
     };
     std::vector<ReapplyItem> todo;
 
-    Each([&](void* asc, int) {
-        if (At<int>(asc, off::ObjectFlags) & 0x10) return;
-        if (!IsA(asc, ascCls)) return;
-        void* avatar = At<void*>(asc, kAscAvatarActor);
-        if (!avatar || At<void*>(avatar, 0) != playerVt) return;
-
+    for (void* asc : playerAscs) {
         const RawByteArray& active = At<RawByteArray>(asc, kAscActiveEffectsArray);
-        if (!active.data || active.num <= 0 || active.num > 512) return;
+        if (!active.data || active.num <= 0 || active.num > 512) continue;
 
         for (int i = 0; i < active.num; ++i) {
             char* elem = active.data + size_t(i) * kActiveGeSize;
@@ -277,7 +239,7 @@ static bool ReapplyMismatchedActiveEffects() {
             const float level = At<float>(elem, kActiveGeLevel);
             todo.push_back({asc, handle, geClass, level, tracked.cdoName});
         }
-    });
+    }
 
     if (todo.empty()) return false;
 
@@ -404,10 +366,76 @@ static void DumpReport(const char* reason, bool printToScreen) {
     }
 }
 
-static bool SyncAll(const char* reason, bool restoreOnly = false) {
-    DiscoverSkillCdoNames();
-    const bool cdoChanged = SyncCdos(restoreOnly);
-    const bool reapplied = ReapplyMismatchedActiveEffects();
+static bool SyncAll(const char* reason, bool restoreOnly = false, bool forceDiscover = false) {
+    // Prune dead CDOs first
+    for (auto it = g_trackedCdos.begin(); it != g_trackedCdos.end();) {
+        if (Object(it->second.objIndex) != it->first)
+            it = g_trackedCdos.erase(it);
+        else
+            ++it;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    const bool doDiscover = forceDiscover || g_skillCdoNames.empty() || now >= g_nextDiscover;
+    if (doDiscover) g_nextDiscover = now + 5000;
+    const bool collectAscs = !restoreOnly && g_api && !g_api->joined();
+
+    const uint64_t skillDataCls = N("KPassiveSkillData");
+    const uint64_t ascCls = N("AbilitySystemComponent");
+    void* const playerVt = Base() + off::CharVt;
+
+    std::vector<uint64_t> newAssetNames;
+    std::vector<FoundCdo> foundCdos;
+    std::vector<void*> playerAscs;
+
+    // Single GUObjectArray pass: collect raw skill FNames, matching CDOs, and live player ASCs.
+    Each([&](void* o, int idx) {
+        const int flags = At<int>(o, off::ObjectFlags);
+        if (flags & 0x10) {
+            if (!g_skillCdoNames.empty()) {
+                const auto it = g_skillCdoNames.find(NameOf(o));
+                if (it != g_skillCdoNames.end()) foundCdos.push_back({o, idx, it->second});
+            }
+            return;
+        }
+        if (doDiscover && ClassOf(o) == skillDataCls) {
+            const RawByteArray& effects = At<RawByteArray>(o, kSkillAppliedEffects);
+            if (effects.data && effects.num > 0 && effects.num <= 64) {
+                for (int i = 0; i < effects.num; ++i) {
+                    const uint64_t assetName =
+                        At<uint64_t>(effects.data + size_t(i) * kSoftClassPtrSize, kSoftClassAssetName);
+                    if (assetName && g_seenSkillAssets.insert(assetName).second) newAssetNames.push_back(assetName);
+                }
+            }
+        }
+        if (collectAscs && IsA(o, ascCls)) {
+            void* avatar = At<void*>(o, kAscAvatarActor);
+            if (avatar && At<void*>(avatar, 0) == playerVt) playerAscs.push_back(o);
+        }
+    });
+
+    bool addedNewNames = false;
+    for (uint64_t assetName : newAssetNames) {
+        std::string name = NameText(assetName);
+        if (name.empty()) continue;
+        if (name.size() < 2 || name.compare(name.size() - 2, 2, "_C") != 0) name += "_C";
+        const std::string cdoName = "Default__" + name;
+        const uint64_t cdoHash = N(cdoName.c_str());
+        if (cdoHash && g_skillCdoNames.try_emplace(cdoHash, cdoName).second) addedNewNames = true;
+    }
+
+    // If new skill CDO names were just discovered, collect their loaded CDOs immediately.
+    if (addedNewNames && !g_skillCdoNames.empty()) {
+        foundCdos.clear();
+        Each([&](void* o, int idx) {
+            if (!(At<int>(o, off::ObjectFlags) & 0x10)) return;
+            const auto it = g_skillCdoNames.find(NameOf(o));
+            if (it != g_skillCdoNames.end()) foundCdos.push_back({o, idx, it->second});
+        });
+    }
+
+    const bool cdoChanged = ApplyCdos(foundCdos, restoreOnly);
+    const bool reapplied = collectAscs ? ReapplyOnAscs(playerAscs) : false;
     if (g_settings.logReport && (cdoChanged || reapplied)) {
         DumpReport(reason, false);
         return true;
@@ -428,29 +456,50 @@ static bool Event(int event, intptr_t arg) {
         case UC_ENABLE:
             g_on = true;
             ReadSettings();
-            SyncAll("enable");
+            if (g_api->joined())
+                RestoreTrackedCdos();
+            else
+                SyncAll("enable", false, true);
             break;
         case UC_DISABLE:
             g_on = false;
-            SyncAll("disable", true);
+            SyncAll("disable", true, false);
             break;
         case UC_SETTINGS:
             ReadSettings();
             if (g_on) {
-                const bool dumped = SyncAll("settings");
-                if (g_settings.logReport && !dumped && !g_trackedCdos.empty()) DumpReport("settings-changed", false);
+                if (g_api->joined()) {
+                    RestoreTrackedCdos();
+                } else {
+                    const bool dumped = SyncAll("settings", false, true);
+                    if (g_settings.logReport && !dumped && !g_trackedCdos.empty())
+                        DumpReport("settings-changed", false);
+                }
             }
             break;
         case UC_LEVEL:
+            if (g_api->joined() && !g_trackedCdos.empty()) RestoreTrackedCdos();
             g_trackedCdos.clear();
             g_reapplyCount = 0;
+            g_nextTick = 0;
+            g_nextDiscover = 0;
             break;
-        case UC_TICK:
-            if (g_on && !g_api->joined()) SyncAll("tick");
+        case UC_TICK: {
+            const ULONGLONG now = GetTickCount64();
+            if (now < g_nextTick) break;
+            g_nextTick = now + 1000;
+            if (g_on) {
+                if (g_api->joined()) {
+                    if (!g_trackedCdos.empty()) RestoreTrackedCdos();
+                } else {
+                    SyncAll("tick", false, false);
+                }
+            }
             break;
+        }
         case UC_CHAT:
             if (g_on && arg && !_wcsicmp(reinterpret_cast<const wchar_t*>(arg), L"!skills")) {
-                SyncAll("chat");
+                if (!g_api->joined()) SyncAll("chat", false, true);
                 DumpReport("chat:!skills", true);
                 return true;
             }
