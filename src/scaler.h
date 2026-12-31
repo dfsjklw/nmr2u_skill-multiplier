@@ -203,6 +203,7 @@ struct TrackedCdo {
     std::string cdoName;
     uint8_t durationPolicy = 0;
     std::vector<TrackedMod> mods;
+    std::vector<std::string> skippedNotes;
 
     static float ReadFloat(const char* mem, int offset) {
         float v = 0.0f;
@@ -224,26 +225,52 @@ struct TrackedCdo {
         objIndex = objectIdx;
         cdoName = std::move(name);
         mods.clear();
+        skippedNotes.clear();
         if (!cdoMem) return;
 
         durationPolicy = ReadByte(cdoMem, kGeDurationPolicy);
         RawByteArray arr{};
         std::memcpy(&arr, cdoMem + kGeModifiers, sizeof(arr));
-        if (!arr.data || arr.num <= 0 || arr.num > 256) return;
+        if (!arr.data || arr.num < 0 || arr.num > 256) return;
+        if (arr.num == 0) {
+            skippedNotes.push_back("no modifiers (mods=0)");
+            return;
+        }
 
         for (int i = 0; i < arr.num; ++i) {
             const char* m = arr.data + size_t(i) * kModInfoSize;
             const uint8_t calcType = ReadByte(m, kModCalcType);
+            const uint8_t op = ReadByte(m, kModOp);
             void* curveTable = nullptr;
             std::memcpy(&curveTable, m + kModScalableCurve, sizeof(curveTable));
-            if (calcType != 0 || curveTable != nullptr) continue;  // Only constant ScalableFloat modifiers
+
+            std::string ownerName;
+            std::string attrName;
+            readMeta(m, ownerName, attrName);
+
+            if (calcType != 0) {
+                skippedNotes.push_back("mod[" + std::to_string(i) + "] " + ownerName + "." + attrName +
+                                       " skipped (calcType=" + std::to_string(calcType) + ")");
+                continue;
+            }
+            if (curveTable != nullptr) {
+                skippedNotes.push_back("mod[" + std::to_string(i) + "] " + ownerName + "." + attrName +
+                                       " skipped (CurveTable)");
+                continue;
+            }
+            if (op == 3) {
+                skippedNotes.push_back("mod[" + std::to_string(i) + "] " + ownerName + "." + attrName +
+                                       " skipped (Override)");
+                continue;
+            }
 
             TrackedMod tm;
             tm.index = i;
-            tm.op = ReadByte(m, kModOp);
+            tm.op = op;
             tm.origVal = ReadFloat(m, kModScalableValue);
             tm.currentVal = tm.origVal;
-            readMeta(m, tm.ownerName, tm.attrName);
+            tm.ownerName = std::move(ownerName);
+            tm.attrName = std::move(attrName);
             tm.isInverse = IsInverseAttribute(tm.ownerName, tm.attrName);
             Polarity dummy = Polarity::Neutral;
             ClassifyAndScale(tm.op, tm.origVal, tm.isInverse, Settings{}, dummy);

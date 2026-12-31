@@ -71,6 +71,14 @@ static uint64_t ClassOf(void* o) {
     return c ? NameOf(c) : 0;
 }
 
+static bool IsA(void* o, uint64_t targetClassName) {
+    if (!o) return false;
+    int depth = 32;
+    for (void* c = At<void*>(o, off::ObjectClass); c && depth--; c = At<void*>(c, off::StructSuper))
+        if (NameOf(c) == targetClassName) return true;
+    return false;
+}
+
 static void* Object(int i) {
     char** chunks = At<char**>(Base(), off::ObjectChunks);
     const int count = At<int>(Base(), off::ObjectCount);
@@ -221,7 +229,7 @@ static bool ReapplyMismatchedActiveEffects() {
     if (!g_api || g_api->joined()) return false;  // Host/server authoritative only
     if (g_trackedCdos.empty()) return false;
 
-    const uint64_t ascCls = N("KAbilitySystemComponent");
+    const uint64_t ascCls = N("AbilitySystemComponent");
     void* const playerVt = Base() + off::CharVt;
 
     struct ReapplyItem {
@@ -235,7 +243,7 @@ static bool ReapplyMismatchedActiveEffects() {
 
     Each([&](void* asc, int) {
         if (At<int>(asc, off::ObjectFlags) & 0x10) return;
-        if (ClassOf(asc) != ascCls) return;
+        if (!IsA(asc, ascCls)) return;
         void* avatar = At<void*>(asc, kAscAvatarActor);
         if (!avatar || At<void*>(avatar, 0) != playerVt) return;
 
@@ -331,6 +339,60 @@ static void DumpReport(const char* reason, bool printToScreen) {
                           tm.currentVal);
             Log(buf);
         }
+        for (const auto& note : tracked.skippedNotes) {
+            std::snprintf(buf, sizeof(buf), "diag:   %s %s", tracked.cdoName.c_str(), note.c_str());
+            Log(buf);
+        }
+    }
+
+    // Collect active player GameplayEffects before calling NameText.
+    struct ActiveInfo {
+        uint64_t defName;
+        uint8_t dur;
+        bool tracked;
+        std::vector<float> evals;
+    };
+    std::vector<ActiveInfo> activeList;
+    const uint64_t ascCls = N("AbilitySystemComponent");
+    void* const playerVt = Base() + off::CharVt;
+    Each([&](void* asc, int) {
+        if (At<int>(asc, off::ObjectFlags) & 0x10) return;
+        if (!IsA(asc, ascCls)) return;
+        void* avatar = At<void*>(asc, kAscAvatarActor);
+        if (!avatar || At<void*>(avatar, 0) != playerVt) return;
+        const RawByteArray& active = At<RawByteArray>(asc, kAscActiveEffectsArray);
+        if (!active.data || active.num <= 0 || active.num > 512) return;
+        for (int i = 0; i < active.num; ++i) {
+            char* elem = active.data + size_t(i) * kActiveGeSize;
+            void* def = At<void*>(elem, kActiveGeDef);
+            if (!def) continue;
+            ActiveInfo info;
+            info.defName = NameOf(def);
+            info.dur = At<uint8_t>(def, kGeDurationPolicy);
+            info.tracked = (g_trackedCdos.find(def) != g_trackedCdos.end());
+            const RawFloatArray& specMods = At<RawFloatArray>(elem, kActiveGeSpecMods);
+            if (specMods.data && specMods.num > 0 && specMods.num <= 32) {
+                for (int m = 0; m < specMods.num; ++m) info.evals.push_back(specMods.data[m]);
+            }
+            activeList.push_back(std::move(info));
+        }
+    });
+
+    if (!activeList.empty()) {
+        std::snprintf(buf, sizeof(buf), "diag: active player GEs (%d):", static_cast<int>(activeList.size()));
+        Log(buf);
+        for (const auto& info : activeList) {
+            std::string ev;
+            for (size_t i = 0; i < info.evals.size(); ++i) {
+                char num[32];
+                std::snprintf(num, sizeof(num), i == 0 ? "%.3f" : ", %.3f", info.evals[i]);
+                ev += num;
+            }
+            const std::string defStr = NameText(info.defName);
+            std::snprintf(buf, sizeof(buf), "diag:   %s [%s] dur=%u eval=[%s]", defStr.c_str(),
+                          info.tracked ? "TRACKED" : "UNTRACKED", static_cast<unsigned>(info.dur), ev.c_str());
+            Log(buf);
+        }
     }
 
     if (printToScreen) {
@@ -342,11 +404,15 @@ static void DumpReport(const char* reason, bool printToScreen) {
     }
 }
 
-static void SyncAll(const char* reason, bool restoreOnly = false) {
+static bool SyncAll(const char* reason, bool restoreOnly = false) {
     DiscoverSkillCdoNames();
     const bool cdoChanged = SyncCdos(restoreOnly);
     const bool reapplied = ReapplyMismatchedActiveEffects();
-    if (g_settings.logReport && (cdoChanged || reapplied)) DumpReport(reason, false);
+    if (g_settings.logReport && (cdoChanged || reapplied)) {
+        DumpReport(reason, false);
+        return true;
+    }
+    return false;
 }
 
 static bool Load(const UnchainedApi* api, void* self) {
@@ -371,8 +437,8 @@ static bool Event(int event, intptr_t arg) {
         case UC_SETTINGS:
             ReadSettings();
             if (g_on) {
-                SyncAll("settings");
-                if (g_settings.logReport && !g_trackedCdos.empty()) DumpReport("settings-changed", false);
+                const bool dumped = SyncAll("settings");
+                if (g_settings.logReport && !dumped && !g_trackedCdos.empty()) DumpReport("settings-changed", false);
             }
             break;
         case UC_LEVEL:

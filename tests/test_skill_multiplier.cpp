@@ -125,6 +125,39 @@ int main() {
     Expect(Near(TrackedCdo::ReadFloat(mods.data(), kModInfoSize + kModScalableValue), 0.85f),
            "Restore returns Damage=0.85");
 
+    // 4. Skipped modifiers (Override and CurveTable) are recorded in skippedNotes
+    std::vector<char> cdoSkip(0x400, 0);
+    std::vector<char> modsSkip(3 * kModInfoSize, 0);
+    // mod[0]: valid Mul 1.30
+    modsSkip[kModOp] = 1;
+    modsSkip[kModCalcType] = 0;
+    float sv0 = 1.30f;
+    std::memcpy(modsSkip.data() + kModScalableValue, &sv0, sizeof(sv0));
+    // mod[1]: Override 5.0
+    modsSkip[kModInfoSize + kModOp] = 3;
+    modsSkip[kModInfoSize + kModCalcType] = 0;
+    float sv1 = 5.0f;
+    std::memcpy(modsSkip.data() + kModInfoSize + kModScalableValue, &sv1, sizeof(sv1));
+    // mod[2]: CurveTable != null
+    modsSkip[2 * kModInfoSize + kModOp] = 1;
+    modsSkip[2 * kModInfoSize + kModCalcType] = 0;
+    void* fakeCurve = reinterpret_cast<void*>(0x12345678);
+    std::memcpy(modsSkip.data() + 2 * kModInfoSize + kModScalableCurve, &fakeCurve, sizeof(fakeCurve));
+
+    RawByteArray arrSkip{modsSkip.data(), 3, 3};
+    cdoSkip[kGeDurationPolicy] = 1;
+    std::memcpy(cdoSkip.data() + kGeModifiers, &arrSkip, sizeof(arrSkip));
+    TrackedCdo trackedSkip;
+    int sIdx = 0;
+    trackedSkip.Snapshot(cdoSkip.data(), 43, "Default__GE_TestSkip_C",
+                         [&](const char*, std::string& owner, std::string& attr) {
+                             owner = "KAttributeSet_Item";
+                             attr = (sIdx == 0) ? "Damage" : (sIdx == 1) ? "MaxAmmo" : "Range";
+                             ++sIdx;
+                         });
+    Expect(trackedSkip.mods.size() == 1, "Snapshot captures only the 1 scalable modifier");
+    Expect(trackedSkip.skippedNotes.size() == 2, "Snapshot records 2 skippedNotes (Override + CurveTable)");
+
     if (g_failures == 0)
         printf("test_skill_multiplier ok\n");
     else
