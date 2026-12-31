@@ -42,6 +42,9 @@ static Settings g_settings;
 static int g_reapplyCount = 0;
 static ULONGLONG g_nextTick = 0;
 static ULONGLONG g_nextDiscover = 0;
+static ULONGLONG g_nextCfgCheck = 0;
+static std::filesystem::file_time_type g_cfgMtime{};
+static bool g_hasCfgMtime = false;
 
 static std::set<uint64_t> g_seenSkillAssets;
 static std::map<uint64_t, std::string> g_skillCdoNames;  // CDO FName -> "Default__GE_*"
@@ -147,38 +150,77 @@ static std::string NameText(uint64_t n) {
     return result;
 }
 
+static bool GetConfigPath(std::filesystem::path& outPath) {
+    if (!g_api || !g_api->folder) return false;
+    const wchar_t* dir = g_api->folder(g_self);
+    if (!dir || !dir[0]) return false;
+    outPath = std::filesystem::path(dir) / L"config.ini";
+    return true;
+}
+
 static void ReadSettings() {
     Settings s;
-    s.useConfigFile = g_api->setting(g_self, "UseConfigFile", 1) != 0;
-    if (s.useConfigFile && g_api->folder) {
-        const wchar_t* dir = g_api->folder(g_self);
-        if (dir && dir[0]) {
-            const std::filesystem::path cfgPath = std::filesystem::path(dir) / L"config.ini";
-            if (!std::filesystem::exists(cfgPath)) {
-                std::ofstream out(cfgPath, std::ios::binary | std::ios::trunc);
-                if (out) {
-                    const std::string text = FormatConfigIni(s);
-                    out.write(text.data(), static_cast<std::streamsize>(text.size()));
-                    g_api->log(g_self, "skill-multiplier: created default config.ini");
-                }
-            } else {
-                std::ifstream in(cfgPath, std::ios::binary);
-                if (in) {
-                    std::ostringstream ss;
-                    ss << in.rdbuf();
-                    ParseConfigIni(ss.str(), s);
-                }
+    const bool wantFile = g_api->setting(g_self, "UseConfigFile", 1) != 0;
+    std::filesystem::path cfgPath;
+    if (wantFile && GetConfigPath(cfgPath)) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(cfgPath, ec);
+        if (!ec && !exists) {
+            std::ofstream out(cfgPath, std::ios::binary | std::ios::trunc);
+            if (out) {
+                const std::string text = FormatConfigIni(s);
+                out.write(text.data(), static_cast<std::streamsize>(text.size()));
+                out.flush();
+                g_api->log(g_self, "skill-multiplier: created default config.ini");
+                const auto mt = std::filesystem::last_write_time(cfgPath, ec);
+                g_hasCfgMtime = !ec;
+                if (!ec) g_cfgMtime = mt;
+                s.useConfigFile = true;
+                g_settings = s;
+                return;
             }
-            g_settings = s;
-            return;
+            g_api->log(g_self, "skill-multiplier: failed to create config.ini, falling back to UI settings");
+        } else if (!ec && exists) {
+            std::ifstream in(cfgPath, std::ios::binary);
+            if (in) {
+                std::ostringstream ss;
+                ss << in.rdbuf();
+                ParseConfigIni(ss.str(), s);
+                const auto mt = std::filesystem::last_write_time(cfgPath, ec);
+                g_hasCfgMtime = !ec;
+                if (!ec) g_cfgMtime = mt;
+                s.useConfigFile = true;
+                g_settings = s;
+                return;
+            }
+            g_api->log(g_self, "skill-multiplier: failed to open config.ini, falling back to UI settings");
+        } else {
+            g_api->log(g_self, "skill-multiplier: failed to stat config.ini, falling back to UI settings");
         }
     }
+    s.useConfigFile = false;
+    g_hasCfgMtime = false;
     s.buffScale = static_cast<float>(g_api->setting(g_self, "BuffMultiplier", 1.0));
     s.debuffScale = static_cast<float>(g_api->setting(g_self, "DebuffMultiplier", 1.0));
     for (int i = 0; i < kDomainCount; ++i)
         s.domainScale[i] = static_cast<float>(g_api->setting(g_self, kDomains[i].key, 1.0));
     s.logReport = g_api->setting(g_self, "LogReport", 0) != 0;
     g_settings = s;
+}
+
+static bool CheckConfigFileModified() {
+    if (!g_settings.useConfigFile) return false;
+    std::filesystem::path cfgPath;
+    if (!GetConfigPath(cfgPath)) return false;
+    std::error_code ec;
+    const auto mt = std::filesystem::last_write_time(cfgPath, ec);
+    if (ec) return false;
+    if (!g_hasCfgMtime || mt != g_cfgMtime) {
+        ReadSettings();
+        g_api->log(g_self, "skill-multiplier: reloaded modified config.ini");
+        return true;
+    }
+    return false;
 }
 
 static void Log(const std::string& s) {
@@ -399,8 +441,9 @@ static void DumpReport(const char* reason, bool printToScreen) {
 
     if (printToScreen) {
         wchar_t msg[256];
-        swprintf_s(msg, L"[skill-multiplier] Buff=%.2fx Debuff=%.2fx Skills=%d CDOs=%d Reapplied=%d (see unchained.log)",
-                   g_settings.buffScale, g_settings.debuffScale, static_cast<int>(g_skillCdoNames.size()),
+        const wchar_t* src = g_settings.useConfigFile ? L"config.ini" : L"ui";
+        swprintf_s(msg, L"[skill-multiplier|%ls] Buff=%.2fx Debuff=%.2fx Skills=%d CDOs=%d Reapplied=%d (see unchained.log)",
+                   src, g_settings.buffScale, g_settings.debuffScale, static_cast<int>(g_skillCdoNames.size()),
                    static_cast<int>(g_trackedCdos.size()), g_reapplyCount);
         g_api->print(g_self, msg);
     }
@@ -416,9 +459,10 @@ static bool SyncAll(const char* reason, bool restoreOnly = false, bool forceDisc
     }
 
     const ULONGLONG now = GetTickCount64();
-    const bool doDiscover = forceDiscover || g_skillCdoNames.empty() || now >= g_nextDiscover;
+    const bool doDiscover = !restoreOnly && (forceDiscover || g_skillCdoNames.empty() || now >= g_nextDiscover);
     if (doDiscover) g_nextDiscover = now + 5000;
-    const bool collectAscs = !restoreOnly && g_api && !g_api->joined();
+    // Also collect player ASCs on restoreOnly (UC_DISABLE) so active infinite skill GEs revert to vanilla live.
+    const bool collectAscs = g_api && !g_api->joined();
 
     const uint64_t skillDataCls = N("KPassiveSkillData");
     const uint64_t ascCls = N("AbilitySystemComponent");
@@ -518,11 +562,14 @@ static bool Event(int event, intptr_t arg) {
             }
             break;
         case UC_LEVEL:
-            if (g_api->joined() && !g_trackedCdos.empty()) RestoreTrackedCdos();
+            // Always restore surviving CDOs before clearing snapshots so map transitions never compound scaling.
+            if (!g_trackedCdos.empty()) RestoreTrackedCdos();
             g_trackedCdos.clear();
             g_reapplyCount = 0;
             g_nextTick = 0;
             g_nextDiscover = 0;
+            g_nextCfgCheck = 0;
+            ReadSettings();
             break;
         case UC_TICK: {
             const ULONGLONG now = GetTickCount64();
@@ -532,7 +579,14 @@ static bool Event(int event, intptr_t arg) {
                 if (g_api->joined()) {
                     if (!g_trackedCdos.empty()) RestoreTrackedCdos();
                 } else {
-                    SyncAll("tick", false, false);
+                    bool cfgChanged = false;
+                    if (now >= g_nextCfgCheck) {
+                        g_nextCfgCheck = now + 5000;
+                        cfgChanged = CheckConfigFileModified();
+                    }
+                    const bool dumped = SyncAll(cfgChanged ? "config.ini-changed" : "tick", false, cfgChanged);
+                    if (cfgChanged && g_settings.logReport && !dumped && !g_trackedCdos.empty())
+                        DumpReport("config.ini-changed", false);
                 }
             }
             break;

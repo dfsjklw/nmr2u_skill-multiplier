@@ -43,6 +43,10 @@ int main() {
     Expect(ClassifyDomain("KAttributeSet_Item", "ShoveStaminaCost") == Domain::Stamina,
            "ShoveStaminaCost -> Stamina (takes priority over Shove)");
     Expect(ClassifyDomain("KAttributeSet_Item", "ReloadSpeed") == Domain::Firearm, "ReloadSpeed -> Firearm");
+    Expect(ClassifyDomain("KAttributeSet_Item", "FalloffMultiplier") == Domain::Firearm, "FalloffMultiplier -> Firearm");
+    Expect(ClassifyDomain("KAttributeSet_Item", "DamageFalloff") == Domain::Firearm, "DamageFalloff -> Firearm");
+    Expect(ClassifyDomain("KAttributeSet_Item", "OverheadCheck") == Domain::Other,
+           "OverheadCheck does not falsely match Headshot");
     Expect(ClassifyDomain("KAttributeSet_Character", "RecoilStrength") == Domain::RecoilSpread,
            "RecoilStrength -> RecoilSpread");
     Expect(ClassifyDomain("KAttributeSet_Item", "AttackAndComboPlayRate") == Domain::ActionSpeed,
@@ -170,6 +174,19 @@ int main() {
     Expect(Near(TrackedCdo::ReadFloat(mods.data(), kModInfoSize + kModScalableValue), 0.85f),
            "Restore returns Damage=0.85");
 
+    // Re-snapshotting a surviving CDO after Restore (simulating UC_LEVEL travel) must not compound scaling
+    TrackedCdo afterTravel;
+    int travelIdx = 0;
+    afterTravel.Snapshot(cdo.data(), 42, "Default__GE_TestTeddyBear_C",
+                         [&](const char*, std::string& owner, std::string& attr) {
+                             owner = "KAttributeSet_Item";
+                             attr = (travelIdx++ == 0) ? "StabilityDamage" : "Damage";
+                         });
+    afterTravel.Apply(cdo.data(), s2_0);
+    Expect(Near(TrackedCdo::ReadFloat(mods.data(), kModScalableValue), 1.60f),
+           "Post-restore re-snapshot applies 2x without compounding (stays 1.60)");
+    afterTravel.Restore(cdo.data());
+
     // Domain-specific mock TeddyBear test: Stability=10x, Damage=2x, Buff=1, Debuff=0
     Settings tb;
     tb.buffScale = 1.0f;
@@ -232,11 +249,17 @@ int main() {
            "INI round-trip preserves values");
 
     Settings iniEdge;
-    ParseConfigIni("\xEF\xBB\xBF# comment\n[Settings]\nBuffMultiplier = 99\nDebuffMultiplier = -2\nLogReport = yes\n",
-                   iniEdge);
-    Expect(Near(iniEdge.buffScale, 10.0f), "INI clamps BuffMultiplier to 10");
-    Expect(Near(iniEdge.debuffScale, 0.0f), "INI clamps DebuffMultiplier to 0");
-    Expect(iniEdge.logReport, "INI parses 'yes' as true");
+    ParseConfigIni(
+        "\xEF\xBB\xBF# comment\n[Settings]\nBuffMultiplier = 99 ; clamp\nDebuffMultiplier = -2 # clamp\n"
+        "LogReport = yes ; inline comment\nDamageScale = 3.5xyz\nHeadshotScale = 2.25 ; inline\n",
+        iniEdge);
+    Expect(Near(iniEdge.buffScale, 10.0f), "INI clamps BuffMultiplier to 10 (with inline comment)");
+    Expect(Near(iniEdge.debuffScale, 0.0f), "INI clamps DebuffMultiplier to 0 (with inline comment)");
+    Expect(iniEdge.logReport, "INI parses 'yes' with inline comment as true");
+    Expect(Near(iniEdge.domainScale[static_cast<int>(Domain::Damage)], 1.0f),
+           "INI rejects float with trailing garbage (3.5xyz)");
+    Expect(Near(iniEdge.domainScale[static_cast<int>(Domain::Headshot)], 2.25f),
+           "INI parses HeadshotScale with inline comment");
 
     if (g_failures == 0)
         printf("test_skill_multiplier ok\n");
