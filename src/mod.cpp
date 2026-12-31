@@ -2,8 +2,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -146,6 +149,30 @@ static std::string NameText(uint64_t n) {
 
 static void ReadSettings() {
     Settings s;
+    s.useConfigFile = g_api->setting(g_self, "UseConfigFile", 1) != 0;
+    if (s.useConfigFile && g_api->folder) {
+        const wchar_t* dir = g_api->folder(g_self);
+        if (dir && dir[0]) {
+            const std::filesystem::path cfgPath = std::filesystem::path(dir) / L"config.ini";
+            if (!std::filesystem::exists(cfgPath)) {
+                std::ofstream out(cfgPath, std::ios::binary | std::ios::trunc);
+                if (out) {
+                    const std::string text = FormatConfigIni(s);
+                    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+                    g_api->log(g_self, "skill-multiplier: created default config.ini");
+                }
+            } else {
+                std::ifstream in(cfgPath, std::ios::binary);
+                if (in) {
+                    std::ostringstream ss;
+                    ss << in.rdbuf();
+                    ParseConfigIni(ss.str(), s);
+                }
+            }
+            g_settings = s;
+            return;
+        }
+    }
     s.buffScale = static_cast<float>(g_api->setting(g_self, "BuffMultiplier", 1.0));
     s.debuffScale = static_cast<float>(g_api->setting(g_self, "DebuffMultiplier", 1.0));
     for (int i = 0; i < kDomainCount; ++i)
@@ -299,7 +326,8 @@ static void DumpReport(const char* reason, bool printToScreen) {
     if (activeDomains.empty()) activeDomains = "all 1.00x";
 
     std::snprintf(buf, sizeof(buf),
-                  "diag: config: Buff=%.2fx Debuff=%.2fx domains=[%s] Skills=%d TrackedCDOs=%d Reapplied=%d",
+                  "diag: config[%s]: Buff=%.2fx Debuff=%.2fx domains=[%s] Skills=%d TrackedCDOs=%d Reapplied=%d",
+                  g_settings.useConfigFile ? "config.ini" : "ui",
                   g_settings.buffScale, g_settings.debuffScale, activeDomains.c_str(),
                   static_cast<int>(g_skillCdoNames.size()), static_cast<int>(g_trackedCdos.size()), g_reapplyCount);
     Log(buf);
@@ -511,6 +539,7 @@ static bool Event(int event, intptr_t arg) {
         }
         case UC_CHAT:
             if (g_on && arg && !_wcsicmp(reinterpret_cast<const wchar_t*>(arg), L"!skills")) {
+                ReadSettings();
                 if (!g_api->joined()) SyncAll("chat", false, true);
                 DumpReport("chat:!skills", true);
                 return true;

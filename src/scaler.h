@@ -3,6 +3,8 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -84,6 +86,7 @@ struct Settings {
     float debuffScale = 1.0f;
     float domainScale[kDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     bool logReport = false;
+    bool useConfigFile = true;
 
     float ScaleFor(Domain d) const {
         const int idx = static_cast<int>(d);
@@ -100,6 +103,87 @@ inline std::string ToLowerAscii(std::string_view s) {
     std::string out(s.size(), '\0');
     for (size_t i = 0; i < s.size(); ++i)
         out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+    return out;
+}
+
+inline std::string_view TrimAscii(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return s;
+}
+
+inline bool ParseBoolValue(std::string_view v, bool fallback) {
+    const std::string l = ToLowerAscii(TrimAscii(v));
+    if (l == "1" || l == "true" || l == "yes" || l == "on") return true;
+    if (l == "0" || l == "false" || l == "no" || l == "off") return false;
+    return fallback;
+}
+
+inline bool ParseFloatValue(std::string_view v, float& out) {
+    std::string tmp(TrimAscii(v));
+    if (tmp.empty()) return false;
+    char* end = nullptr;
+    const float val = std::strtof(tmp.c_str(), &end);
+    if (end == tmp.c_str() || !std::isfinite(val)) return false;
+    out = val;
+    return true;
+}
+
+inline int ParseConfigIni(std::string_view text, Settings& s) {
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.remove_prefix(3);
+    }
+    int applied = 0;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos) nl = text.size();
+        std::string_view line = TrimAscii(text.substr(pos, nl - pos));
+        pos = (nl == text.size()) ? text.size() + 1 : nl + 1;
+        if (line.empty() || line.front() == ';' || line.front() == '#' || line.front() == '[') continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string_view::npos) continue;
+        const std::string key = ToLowerAscii(TrimAscii(line.substr(0, eq)));
+        const std::string_view val = TrimAscii(line.substr(eq + 1));
+        float f = 0.0f;
+        if (key == "buffmultiplier" && ParseFloatValue(val, f)) {
+            s.buffScale = std::clamp(f, 0.0f, 10.0f);
+            ++applied;
+        } else if (key == "debuffmultiplier" && ParseFloatValue(val, f)) {
+            s.debuffScale = std::clamp(f, 0.0f, 10.0f);
+            ++applied;
+        } else if (key == "logreport") {
+            s.logReport = ParseBoolValue(val, s.logReport);
+            ++applied;
+        } else {
+            for (int i = 0; i < kDomainCount; ++i) {
+                if (key == ToLowerAscii(kDomains[i].key) && ParseFloatValue(val, f)) {
+                    s.domainScale[i] = std::clamp(f, 0.0f, 10.0f);
+                    ++applied;
+                    break;
+                }
+            }
+        }
+    }
+    return applied;
+}
+
+inline std::string FormatConfigIni(const Settings& s) {
+    std::string out;
+    out.reserve(1024);
+    out += "; skill-multiplier configuration file (used when UseConfigFile=1 in mod settings)\n";
+    out += "; Edit values below and type !skills in chat or toggle settings to reload.\n\n";
+    out += "[Settings]\n";
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "BuffMultiplier=%.2f\nDebuffMultiplier=%.2f\n\n", s.buffScale, s.debuffScale);
+    out += buf;
+    for (int i = 0; i < kDomainCount; ++i) {
+        std::snprintf(buf, sizeof(buf), "%s=%.2f\n", kDomains[i].key, s.domainScale[i]);
+        out += buf;
+    }
+    std::snprintf(buf, sizeof(buf), "\nLogReport=%d\n", s.logReport ? 1 : 0);
+    out += buf;
     return out;
 }
 

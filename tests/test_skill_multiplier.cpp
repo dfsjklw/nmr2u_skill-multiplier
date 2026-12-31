@@ -215,6 +215,29 @@ int main() {
     Expect(trackedSkip.mods.size() == 1, "Snapshot captures only the 1 scalable modifier");
     Expect(trackedSkip.skippedNotes.size() == 2, "Snapshot records 2 skippedNotes (Override + CurveTable)");
 
+    // 5. INI config parse + format round-trip
+    Settings iniSrc;
+    iniSrc.buffScale = 2.5f;
+    iniSrc.debuffScale = 0.5f;
+    iniSrc.domainScale[static_cast<int>(Domain::Damage)] = 3.25f;
+    iniSrc.domainScale[static_cast<int>(Domain::Stamina)] = 0.0f;
+    iniSrc.logReport = true;
+    const std::string iniText = FormatConfigIni(iniSrc);
+    Settings iniDst;
+    const int parsedCount = ParseConfigIni(iniText, iniDst);
+    Expect(parsedCount == 15, "FormatConfigIni -> ParseConfigIni reads all 15 settings");
+    Expect(Near(iniDst.buffScale, 2.5f) && Near(iniDst.debuffScale, 0.5f) &&
+               Near(iniDst.domainScale[static_cast<int>(Domain::Damage)], 3.25f) &&
+               Near(iniDst.domainScale[static_cast<int>(Domain::Stamina)], 0.0f) && iniDst.logReport,
+           "INI round-trip preserves values");
+
+    Settings iniEdge;
+    ParseConfigIni("\xEF\xBB\xBF# comment\n[Settings]\nBuffMultiplier = 99\nDebuffMultiplier = -2\nLogReport = yes\n",
+                   iniEdge);
+    Expect(Near(iniEdge.buffScale, 10.0f), "INI clamps BuffMultiplier to 10");
+    Expect(Near(iniEdge.debuffScale, 0.0f), "INI clamps DebuffMultiplier to 0");
+    Expect(iniEdge.logReport, "INI parses 'yes' as true");
+
     if (g_failures == 0)
         printf("test_skill_multiplier ok\n");
     else
