@@ -36,10 +36,59 @@ constexpr int kActiveGeLevel = 0x2a8;           // Spec (0x18) + Level (0x290) =
 
 enum class Polarity : uint8_t { Neutral, Buff, Debuff };
 
+enum class Domain : uint8_t {
+    Damage,
+    Headshot,
+    Stability,
+    Shove,
+    Firearm,
+    RecoilSpread,
+    ActionSpeed,
+    HealthDefense,
+    Stamina,
+    MedicalInfection,
+    MovementStealth,
+    InventoryUtility,
+    Other,
+};
+
+constexpr int kDomainCount = 12;
+
+struct DomainMeta {
+    const char* key;
+    const char* shortName;
+};
+
+inline constexpr DomainMeta kDomains[kDomainCount] = {
+    {"DamageScale", "Damage"},
+    {"HeadshotScale", "Headshot"},
+    {"StabilityScale", "Stability"},
+    {"ShoveScale", "Shove"},
+    {"FirearmScale", "Firearm"},
+    {"RecoilSpreadScale", "RecoilSpread"},
+    {"ActionSpeedScale", "ActionSpeed"},
+    {"HealthDefenseScale", "HealthDefense"},
+    {"StaminaScale", "Stamina"},
+    {"MedicalInfectionScale", "MedicalInfection"},
+    {"MovementStealthScale", "MovementStealth"},
+    {"InventoryUtilityScale", "InventoryUtility"},
+};
+
+inline const char* DomainName(Domain d) {
+    const int idx = static_cast<int>(d);
+    return (idx >= 0 && idx < kDomainCount) ? kDomains[idx].shortName : "Other";
+}
+
 struct Settings {
     float buffScale = 1.0f;
     float debuffScale = 1.0f;
+    float domainScale[kDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     bool logReport = false;
+
+    float ScaleFor(Domain d) const {
+        const int idx = static_cast<int>(d);
+        return (idx >= 0 && idx < kDomainCount) ? domainScale[idx] : 1.0f;
+    }
 };
 
 struct RawByteArray {
@@ -121,6 +170,52 @@ inline bool IsInverseAttribute(std::string_view /*owner*/, std::string_view attr
     return ContainsAny(a, kInversePatterns);
 }
 
+inline Domain ClassifyDomain(std::string_view owner, std::string_view attr) {
+    const std::string o = ToLowerAscii(owner);
+    const std::string a = ToLowerAscii(attr);
+
+    if (o.find("stamina") != std::string::npos ||
+        ContainsAny(a, {"staminacost", "staminadrain", "staminastarved", "staminarefunded", "regendelay", "regenrate",
+                        "drainrate"}))
+        return Domain::Stamina;
+
+    if (ContainsAny(a, {"heal", "pill", "infection", "infectious", "bleeding"})) return Domain::MedicalInfection;
+
+    if (o.find("inventory") != std::string::npos ||
+        ContainsAny(a, {"backpack", "quickslot", "maxweight", "weightmultiplier", "stacksize", "maxstack",
+                        "ammoreceived", "battery", "durability"}))
+        return Domain::InventoryUtility;
+
+    if (o.find("movement") != std::string::npos ||
+        ContainsAny(a, {"movementspeed", "sprintingspeed", "noisestimuli", "gunshotstim"}))
+        return Domain::MovementStealth;
+
+    if (o.find("health") != std::string::npos ||
+        ContainsAny(a, {"maxhealth", "shield", "mitigation", "incomingdamage", "incomingzombiedamage",
+                        "environmentdamage", "zombieswipedamage", "friendlyfire", "selfexplosive", "downed",
+                        "blockdamageangle", "damageblockangle"}))
+        return Domain::HealthDefense;
+
+    if (ContainsAny(a, {"playrate", "swapweaponspeed", "interactionspeed", "selfrevive", "turnrate", "lookuprate"}))
+        return Domain::ActionSpeed;
+
+    if (ContainsAny(a, {"recoil", "spread"})) return Domain::RecoilSpread;
+
+    if (a.find("shove") != std::string::npos) return Domain::Shove;
+
+    if (ContainsAny(a, {"headshot", "head"})) return Domain::Headshot;
+
+    if (o.find("stability") != std::string::npos || a.find("stability") != std::string::npos) return Domain::Stability;
+
+    if (ContainsAny(a, {"reload", "rateoffire", "cooldown", "ammocapacity", "ammochamberable", "bulletspershot",
+                        "penetration", "range"}))
+        return Domain::Firearm;
+
+    if (ContainsAny(a, {"damage", "cleave", "limb", "throw"})) return Domain::Damage;
+
+    return Domain::Other;
+}
+
 inline const char* PolarityName(Polarity p) {
     switch (p) {
         case Polarity::Buff:
@@ -151,25 +246,31 @@ inline const char* ModOpName(uint8_t op) {
     }
 }
 
-// Scales a modifier's delta magnitude based on Buff/Debuff polarity and op type.
+// Scales a modifier's delta magnitude based on Buff/Debuff polarity, domain scale, and op type.
 // For multiplicative reductions (0 < val < 1), uses pow(val, scale) clamped >= 0.05 to avoid negative values.
-inline float ClassifyAndScale(uint8_t op, float origVal, bool isInverse, const Settings& s, Polarity& outPolarity) {
+inline float ClassifyAndScale(uint8_t op, float origVal, bool isInverse, Domain domain, const Settings& s,
+                              Polarity& outPolarity) {
     outPolarity = Polarity::Neutral;
     if (!std::isfinite(origVal)) return origVal;
+
+    auto effectiveScale = [&](bool isBuff) {
+        const float globalScale = std::clamp(isBuff ? s.buffScale : s.debuffScale, 0.0f, 10.0f);
+        const float domScale = std::clamp(s.ScaleFor(domain), 0.0f, 10.0f);
+        return std::clamp(globalScale * domScale, 0.0f, 10.0f);
+    };
 
     if (op == 0 || op == 5) {  // AddBase / AddFinal
         if (std::fabs(origVal) < 1e-6f) return origVal;
         const bool isBuff = isInverse ? (origVal < 0.0f) : (origVal > 0.0f);
         outPolarity = isBuff ? Polarity::Buff : Polarity::Debuff;
-        const float scale = std::clamp(isBuff ? s.buffScale : s.debuffScale, 0.0f, 10.0f);
-        return origVal * scale;
+        return origVal * effectiveScale(isBuff);
     }
 
     if (op == 1 || op == 4) {  // MultiplyAdditive / MultiplyCompound
         if (std::fabs(origVal - 1.0f) < 1e-6f || origVal <= 0.0f) return origVal;
         const bool isBuff = isInverse ? (origVal < 1.0f) : (origVal > 1.0f);
         outPolarity = isBuff ? Polarity::Buff : Polarity::Debuff;
-        const float scale = std::clamp(isBuff ? s.buffScale : s.debuffScale, 0.0f, 10.0f);
+        const float scale = effectiveScale(isBuff);
         if (origVal > 1.0f) return std::clamp(1.0f + (origVal - 1.0f) * scale, 1.0f, 100.0f);
         return std::clamp(std::pow(origVal, scale), 0.05f, 1.0f);
     }
@@ -178,7 +279,7 @@ inline float ClassifyAndScale(uint8_t op, float origVal, bool isInverse, const S
         if (std::fabs(origVal - 1.0f) < 1e-6f || origVal <= 0.0f) return origVal;
         const bool isBuff = isInverse ? (origVal > 1.0f) : (origVal < 1.0f);
         outPolarity = isBuff ? Polarity::Buff : Polarity::Debuff;
-        const float scale = std::clamp(isBuff ? s.buffScale : s.debuffScale, 0.0f, 10.0f);
+        const float scale = effectiveScale(isBuff);
         if (origVal > 1.0f) return std::clamp(1.0f + (origVal - 1.0f) * scale, 1.0f, 100.0f);
         return std::clamp(std::pow(origVal, scale), 0.05f, 1.0f);
     }
@@ -192,6 +293,7 @@ struct TrackedMod {
     float origVal = 0.0f;
     float currentVal = 0.0f;
     bool isInverse = false;
+    Domain domain = Domain::Other;
     Polarity polarity = Polarity::Neutral;
     std::string ownerName;
     std::string attrName;
@@ -272,8 +374,9 @@ struct TrackedCdo {
             tm.ownerName = std::move(ownerName);
             tm.attrName = std::move(attrName);
             tm.isInverse = IsInverseAttribute(tm.ownerName, tm.attrName);
+            tm.domain = ClassifyDomain(tm.ownerName, tm.attrName);
             Polarity dummy = Polarity::Neutral;
-            ClassifyAndScale(tm.op, tm.origVal, tm.isInverse, Settings{}, dummy);
+            ClassifyAndScale(tm.op, tm.origVal, tm.isInverse, tm.domain, Settings{}, dummy);
             tm.polarity = dummy;
             mods.push_back(std::move(tm));
         }
@@ -290,7 +393,7 @@ struct TrackedCdo {
         for (auto& tm : mods) {
             if (tm.index < 0 || tm.index >= arr.num) continue;
             Polarity pol = Polarity::Neutral;
-            const float target = ClassifyAndScale(tm.op, tm.origVal, tm.isInverse, s, pol);
+            const float target = ClassifyAndScale(tm.op, tm.origVal, tm.isInverse, tm.domain, s, pol);
             tm.polarity = pol;
             char* m = arr.data + size_t(tm.index) * kModInfoSize;
             const float live = ReadFloat(m, kModScalableValue);

@@ -32,51 +32,96 @@ int main() {
     Expect(!IsInverseAttribute("KAttributeSet_Item", "Damage"), "Damage is positive");
     Expect(!IsInverseAttribute("KAttributeSet_Item", "HeavyAttackDamage"), "HeavyAttackDamage is positive");
 
-    // 2. ClassifyAndScale across ops and slider values
-    Settings s2_0{2.0f, 0.0f, false};
-    Settings s10_10{10.0f, 10.0f, false};
-    Settings s0_1{0.0f, 1.0f, false};
-    Settings s05_05{0.5f, 0.5f, false};
+    // 2. ClassifyDomain across all 12 domains + priority edge cases
+    Expect(ClassifyDomain("KAttributeSet_Item", "Damage") == Domain::Damage, "Damage -> Damage");
+    Expect(ClassifyDomain("KAttributeSet_Item", "HeavyAttackHeadshotDamage") == Domain::Headshot,
+           "HeavyAttackHeadshotDamage -> Headshot");
+    Expect(ClassifyDomain("KAttributeSet_Item", "HeavyAttackStabilityDamage") == Domain::Stability,
+           "HeavyAttackStabilityDamage -> Stability");
+    Expect(ClassifyDomain("KAttributeSet_Item", "ShoveStabilityDamage") == Domain::Shove,
+           "ShoveStabilityDamage -> Shove");
+    Expect(ClassifyDomain("KAttributeSet_Item", "ShoveStaminaCost") == Domain::Stamina,
+           "ShoveStaminaCost -> Stamina (takes priority over Shove)");
+    Expect(ClassifyDomain("KAttributeSet_Item", "ReloadSpeed") == Domain::Firearm, "ReloadSpeed -> Firearm");
+    Expect(ClassifyDomain("KAttributeSet_Character", "RecoilStrength") == Domain::RecoilSpread,
+           "RecoilStrength -> RecoilSpread");
+    Expect(ClassifyDomain("KAttributeSet_Item", "AttackAndComboPlayRate") == Domain::ActionSpeed,
+           "AttackAndComboPlayRate -> ActionSpeed");
+    Expect(ClassifyDomain("KAttributeSet_Resistance", "ZombieSwipeDamageResistance") == Domain::HealthDefense,
+           "ZombieSwipeDamageResistance -> HealthDefense");
+    Expect(ClassifyDomain("KAttributeSet_Item", "HealModifier") == Domain::MedicalInfection,
+           "Item.HealModifier -> MedicalInfection");
+    Expect(ClassifyDomain("KAttributeSet_Character", "GunshotStimMultiplier") == Domain::MovementStealth,
+           "GunshotStimMultiplier -> MovementStealth");
+    Expect(ClassifyDomain("KAttributeSet_Item", "Durability") == Domain::InventoryUtility,
+           "Item.Durability -> InventoryUtility");
+    Expect(ClassifyDomain("KAttributeSet_Unknown", "MysteryAttr") == Domain::Other, "Unknown -> Other");
+
+    // 3. ClassifyAndScale across ops, slider values, and domain multipliers
+    Settings s2_0;
+    s2_0.buffScale = 2.0f;
+    s2_0.debuffScale = 0.0f;
+    Settings s10_10;
+    s10_10.buffScale = 10.0f;
+    s10_10.debuffScale = 10.0f;
+    Settings s0_1;
+    s0_1.buffScale = 0.0f;
+    s0_1.debuffScale = 1.0f;
+    Settings s05_05;
+    s05_05.buffScale = 0.5f;
+    s05_05.debuffScale = 0.5f;
     Polarity pol = Polarity::Neutral;
 
     // Positive Mul > 1 (e.g. TeddyBear StabilityDamage 1.30)
-    Expect(Near(ClassifyAndScale(1, 1.30f, false, s2_0, pol), 1.60f) && pol == Polarity::Buff,
+    Expect(Near(ClassifyAndScale(1, 1.30f, false, Domain::Stability, s2_0, pol), 1.60f) && pol == Polarity::Buff,
            "Mul 1.30 buff x2 -> 1.60");
-    Expect(Near(ClassifyAndScale(1, 1.30f, false, s10_10, pol), 4.00f) && pol == Polarity::Buff,
+    Expect(Near(ClassifyAndScale(1, 1.30f, false, Domain::Stability, s10_10, pol), 4.00f) && pol == Polarity::Buff,
            "Mul 1.30 buff x10 -> 4.00");
-    Expect(Near(ClassifyAndScale(1, 1.30f, false, s0_1, pol), 1.00f) && pol == Polarity::Buff,
+    Expect(Near(ClassifyAndScale(1, 1.30f, false, Domain::Stability, s0_1, pol), 1.00f) && pol == Polarity::Buff,
            "Mul 1.30 buff x0 -> 1.00");
-    Expect(Near(ClassifyAndScale(1, 1.30f, false, s05_05, pol), 1.15f) && pol == Polarity::Buff,
+    Expect(Near(ClassifyAndScale(1, 1.30f, false, Domain::Stability, s05_05, pol), 1.15f) && pol == Polarity::Buff,
            "Mul 1.30 buff x0.5 -> 1.15");
 
+    // Domain multiplier combined with global multiplier (clamped to 10.0)
+    Settings domMix;
+    domMix.buffScale = 2.0f;
+    domMix.debuffScale = 0.0f;
+    domMix.domainScale[static_cast<int>(Domain::Stability)] = 3.0f;  // 2 * 3 = 6
+    domMix.domainScale[static_cast<int>(Domain::Damage)] = 8.0f;     // 2 * 8 -> clamped 10
+    Expect(Near(ClassifyAndScale(1, 1.30f, false, Domain::Stability, domMix, pol), 2.80f),
+           "Global 2x * Stability 3x = 6x -> 1.30 becomes 2.80");
+    Expect(Near(ClassifyAndScale(1, 1.30f, false, Domain::Damage, domMix, pol), 4.00f),
+           "Global 2x * Damage 8x clamps to 10x -> 1.30 becomes 4.00");
+
     // Positive Mul < 1 (e.g. TeddyBear Damage 0.85 debuff)
-    Expect(Near(ClassifyAndScale(1, 0.85f, false, s2_0, pol), 1.00f) && pol == Polarity::Debuff,
+    Expect(Near(ClassifyAndScale(1, 0.85f, false, Domain::Damage, s2_0, pol), 1.00f) && pol == Polarity::Debuff,
            "Mul 0.85 debuff x0 -> 1.00 (immune)");
-    Expect(Near(ClassifyAndScale(1, 0.85f, false, s10_10, pol), std::pow(0.85f, 10.0f)) && pol == Polarity::Debuff,
+    Expect(Near(ClassifyAndScale(1, 0.85f, false, Domain::Damage, s10_10, pol), std::pow(0.85f, 10.0f)) &&
+               pol == Polarity::Debuff,
            "Mul 0.85 debuff x10 -> pow(0.85,10)");
 
     // Inverse Mul < 1 (e.g. Guts RegenDelay 0.50 buff)
-    Expect(Near(ClassifyAndScale(1, 0.50f, true, s2_0, pol), 0.25f) && pol == Polarity::Buff,
+    Expect(Near(ClassifyAndScale(1, 0.50f, true, Domain::Stamina, s2_0, pol), 0.25f) && pol == Polarity::Buff,
            "Inverse Mul 0.50 buff x2 -> 0.25");
-    Expect(Near(ClassifyAndScale(1, 0.50f, true, s10_10, pol), 0.05f) && pol == Polarity::Buff,
+    Expect(Near(ClassifyAndScale(1, 0.50f, true, Domain::Stamina, s10_10, pol), 0.05f) && pol == Polarity::Buff,
            "Inverse Mul 0.50 buff x10 clamps >= 0.05");
 
     // Inverse Mul > 1 (e.g. recoil multiplier 1.20 debuff)
-    Expect(Near(ClassifyAndScale(1, 1.20f, true, s2_0, pol), 1.00f) && pol == Polarity::Debuff,
+    Expect(Near(ClassifyAndScale(1, 1.20f, true, Domain::RecoilSpread, s2_0, pol), 1.00f) && pol == Polarity::Debuff,
            "Inverse Mul 1.20 debuff x0 -> 1.00");
-    Expect(Near(ClassifyAndScale(1, 1.20f, true, s10_10, pol), 3.00f) && pol == Polarity::Debuff,
+    Expect(Near(ClassifyAndScale(1, 1.20f, true, Domain::RecoilSpread, s10_10, pol), 3.00f) && pol == Polarity::Debuff,
            "Inverse Mul 1.20 debuff x10 -> 3.00");
 
     // AddBase (op=0) & Override (op=3) & DivideAdditive (op=2) & MulCompound (op=4)
-    Expect(Near(ClassifyAndScale(0, 0.02f, false, s10_10, pol), 0.20f) && pol == Polarity::Buff,
+    Expect(Near(ClassifyAndScale(0, 0.02f, false, Domain::Stamina, s10_10, pol), 0.20f) && pol == Polarity::Buff,
            "AddBase +0.02 buff x10 -> +0.20");
-    Expect(Near(ClassifyAndScale(0, -10.0f, true, s2_0, pol), -20.0f) && pol == Polarity::Buff,
+    Expect(Near(ClassifyAndScale(0, -10.0f, true, Domain::Stamina, s2_0, pol), -20.0f) && pol == Polarity::Buff,
            "Inverse AddBase -10 buff x2 -> -20");
-    Expect(Near(ClassifyAndScale(2, 2.0f, true, s10_10, pol), 11.0f) && pol == Polarity::Buff,
+    Expect(Near(ClassifyAndScale(2, 2.0f, true, Domain::Firearm, s10_10, pol), 11.0f) && pol == Polarity::Buff,
            "Inverse DivAdd 2.0 buff x10 -> 11.0");
-    Expect(Near(ClassifyAndScale(4, 1.50f, false, s2_0, pol), 2.00f) && pol == Polarity::Buff,
+    Expect(Near(ClassifyAndScale(4, 1.50f, false, Domain::Damage, s2_0, pol), 2.00f) && pol == Polarity::Buff,
            "MulCompound 1.50 buff x2 -> 2.00");
-    Expect(Near(ClassifyAndScale(3, 99.0f, false, s10_10, pol), 99.0f) && pol == Polarity::Neutral,
+    Expect(Near(ClassifyAndScale(3, 99.0f, false, Domain::Damage, s10_10, pol), 99.0f) && pol == Polarity::Neutral,
            "Override left untouched");
 
     // 3. Mock UGameplayEffect CDO Snapshot -> Apply -> Restore
@@ -124,6 +169,18 @@ int main() {
     Expect(Near(TrackedCdo::ReadFloat(mods.data(), kModScalableValue), 1.30f), "Restore returns StabilityDamage=1.30");
     Expect(Near(TrackedCdo::ReadFloat(mods.data(), kModInfoSize + kModScalableValue), 0.85f),
            "Restore returns Damage=0.85");
+
+    // Domain-specific mock TeddyBear test: Stability=10x, Damage=2x, Buff=1, Debuff=0
+    Settings tb;
+    tb.buffScale = 1.0f;
+    tb.debuffScale = 0.0f;
+    tb.domainScale[static_cast<int>(Domain::Stability)] = 10.0f;
+    tb.domainScale[static_cast<int>(Domain::Damage)] = 2.0f;
+    tracked.Apply(cdo.data(), tb);
+    Expect(Near(TrackedCdo::ReadFloat(mods.data(), kModScalableValue), 4.00f),
+           "Mock TeddyBear Stability x10 -> 4.00");
+    Expect(Near(TrackedCdo::ReadFloat(mods.data(), kModInfoSize + kModScalableValue), 1.00f),
+           "Mock TeddyBear Damage debuff stays immune at 1.00");
 
     // 4. Skipped modifiers (Override and CurveTable) are recorded in skippedNotes
     std::vector<char> cdoSkip(0x400, 0);

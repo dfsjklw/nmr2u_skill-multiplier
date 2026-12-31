@@ -148,6 +148,8 @@ static void ReadSettings() {
     Settings s;
     s.buffScale = static_cast<float>(g_api->setting(g_self, "BuffMultiplier", 1.0));
     s.debuffScale = static_cast<float>(g_api->setting(g_self, "DebuffMultiplier", 1.0));
+    for (int i = 0; i < kDomainCount; ++i)
+        s.domainScale[i] = static_cast<float>(g_api->setting(g_self, kDomains[i].key, 1.0));
     s.logReport = g_api->setting(g_self, "LogReport", 0) != 0;
     g_settings = s;
 }
@@ -286,19 +288,29 @@ static void DumpReport(const char* reason, bool printToScreen) {
     char buf[512];
     std::snprintf(buf, sizeof(buf), "diag: === skill-multiplier report (%s) ===", reason ? reason : "manual");
     Log(buf);
+    std::string activeDomains;
+    for (int i = 0; i < kDomainCount; ++i) {
+        if (std::fabs(g_settings.domainScale[i] - 1.0f) <= 1e-4f) continue;
+        char d[64];
+        std::snprintf(d, sizeof(d), activeDomains.empty() ? "%s=%.2fx" : ", %s=%.2fx", kDomains[i].shortName,
+                      g_settings.domainScale[i]);
+        activeDomains += d;
+    }
+    if (activeDomains.empty()) activeDomains = "all 1.00x";
+
     std::snprintf(buf, sizeof(buf),
-                  "diag: config: Buff=%.2fx Debuff=%.2fx Skills=%d TrackedCDOs=%d Reapplied=%d", g_settings.buffScale,
-                  g_settings.debuffScale, static_cast<int>(g_skillCdoNames.size()),
-                  static_cast<int>(g_trackedCdos.size()), g_reapplyCount);
+                  "diag: config: Buff=%.2fx Debuff=%.2fx domains=[%s] Skills=%d TrackedCDOs=%d Reapplied=%d",
+                  g_settings.buffScale, g_settings.debuffScale, activeDomains.c_str(),
+                  static_cast<int>(g_skillCdoNames.size()), static_cast<int>(g_trackedCdos.size()), g_reapplyCount);
     Log(buf);
 
     for (const auto& [ptr, tracked] : g_trackedCdos) {
         if (Object(tracked.objIndex) != ptr) continue;
         for (const auto& tm : tracked.mods) {
-            std::snprintf(buf, sizeof(buf), "diag:   %s mod[%d] %s.%s [%s%s] op=%s %.3f -> %.3f",
+            std::snprintf(buf, sizeof(buf), "diag:   %s mod[%d] %s.%s [%s, %s%s] op=%s %.3f -> %.3f",
                           tracked.cdoName.c_str(), tm.index, tm.ownerName.c_str(), tm.attrName.c_str(),
-                          PolarityName(tm.polarity), tm.isInverse ? ",inv" : "", ModOpName(tm.op), tm.origVal,
-                          tm.currentVal);
+                          PolarityName(tm.polarity), DomainName(tm.domain), tm.isInverse ? ",inv" : "",
+                          ModOpName(tm.op), tm.origVal, tm.currentVal);
             Log(buf);
         }
         for (const auto& note : tracked.skippedNotes) {
