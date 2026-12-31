@@ -1,0 +1,401 @@
+#include <windows.h>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "sdk/unchained.h"
+#include "sdk/game.h"
+#include "scaler.h"
+
+extern char* Unchained_Image;
+
+namespace skill_multiplier {
+
+struct RawFString {
+    wchar_t* data;
+    int num, max;
+};
+
+struct RawFloatArray {
+    float* data;
+    int num, max;
+};
+
+struct RawActiveGeHandle {
+    int32_t id;
+    uint8_t passed;
+    uint8_t pad[3];
+};
+
+static const UnchainedApi* g_api = nullptr;
+static void* g_self = nullptr;
+static bool g_on = false;
+static Settings g_settings;
+static int g_reapplyCount = 0;
+
+static std::set<uint64_t> g_seenSkillAssets;
+static std::map<uint64_t, std::string> g_skillCdoNames;  // CDO FName -> "Default__GE_*"
+static std::map<void*, TrackedCdo> g_trackedCdos;
+
+static char* Base() {
+    static char* b = reinterpret_cast<char*>(GetModuleHandleW(nullptr));
+    return Unchained_Image ? Unchained_Image : b;
+}
+
+template <class F>
+static F GameFn(uint32_t rva) {
+    return reinterpret_cast<F>(Base() + rva);
+}
+
+template <class F>
+static F VtFn(void* o, int offset) {
+    return reinterpret_cast<F>(At<void**>(o, 0)[offset / 8]);
+}
+
+static uint64_t N(const char* text) {
+    static std::map<std::string, uint64_t> known;
+    auto [it, fresh] = known.try_emplace(text, 0);
+    if (fresh) GameFn<void* (*)(uint64_t*, const char*, int)>(off::FNameCtor)(&it->second, text, 1);
+    return it->second;
+}
+
+static uint64_t NameOf(void* o) { return At<uint64_t>(o, off::ObjectName); }
+
+static uint64_t ClassOf(void* o) {
+    void* c = At<void*>(o, off::ObjectClass);
+    return c ? NameOf(c) : 0;
+}
+
+static void* Object(int i) {
+    char** chunks = At<char**>(Base(), off::ObjectChunks);
+    const int count = At<int>(Base(), off::ObjectCount);
+    if (!chunks || i < 0 || i >= count) return nullptr;
+    char* chunk = chunks[i >> 16];
+    if (!chunk) return nullptr;
+    char* item = chunk + 0x18ull * (i & 0xffff);
+    return (At<int>(item, 8) & off::ObjectDead) ? nullptr : At<void*>(item, 0);
+}
+
+template <class F>
+static void Each(F&& f) {
+    const int num = At<int>(Base(), off::ObjectCount);
+    char** chunks = At<char**>(Base(), off::ObjectChunks);
+    if (!chunks) return;
+    for (int i = 0; i < num; ++i) {
+        char* c = chunks[i >> 16];
+        if (!c) {
+            i |= 0xffff;
+            continue;
+        }
+        char* item = c + 0x18ull * (i & 0xffff);
+        void* o = At<void*>(item, 0);
+        if (o && !(At<int>(item, 8) & off::ObjectDead) && At<void*>(o, off::ObjectClass)) f(o, i);
+    }
+}
+
+static std::string WideToUtf8(const wchar_t* w, int maxChars = 256) {
+    if (!w || maxChars <= 0) return {};
+    int len = 0;
+    while (len < maxChars && w[len] != L'\0') ++len;
+    if (len == 0) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, w, len, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, len, out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+static std::string NameText(uint64_t n) {
+    if (!n) return {};
+    static void* lib = nullptr;
+    static void* fn = nullptr;
+    if (!lib) {
+        void* any = GameFn<void* (*)()>(off::MaterialClass)();
+        void* cls = static_cast<char*>(At<void**>(any, off::ClassChain)[0]) - off::ClassChain;
+        lib = GameFn<void* (*)(void*, void*, const wchar_t*, const wchar_t*, uint32_t, void*, bool, void*)>(
+            off::StaticLoadObject)(cls, nullptr, L"/Script/Engine.Default__KismetStringLibrary", nullptr, 0, nullptr,
+                                   true, nullptr);
+        if (lib) fn = GameFn<void* (*)(void*, uint64_t)>(off::FindFunction)(lib, N("Conv_NameToString"));
+    }
+    if (!fn) return {};
+    struct {
+        uint64_t name;
+        RawFString out;
+    } p{n, {}};
+    VtFn<void (*)(void*, void*, void*)>(lib, off::VtProcessEvent)(lib, fn, &p);
+    std::string result;
+    if (p.out.data && p.out.num > 1) result = WideToUtf8(p.out.data, p.out.num);
+    if (p.out.data) GameFn<void (*)(void*)>(off::Free)(p.out.data);
+    return result;
+}
+
+static void ReadSettings() {
+    Settings s;
+    s.buffScale = static_cast<float>(g_api->setting(g_self, "BuffMultiplier", 1.0));
+    s.debuffScale = static_cast<float>(g_api->setting(g_self, "DebuffMultiplier", 1.0));
+    s.logReport = g_api->setting(g_self, "LogReport", 0) != 0;
+    g_settings = s;
+}
+
+static void Log(const std::string& s) {
+    if (g_api && g_self) g_api->log(g_self, s.c_str());
+}
+
+static void DiscoverSkillCdoNames() {
+    const uint64_t skillDataCls = N("KPassiveSkillData");
+    std::vector<uint64_t> newAssetNames;
+
+    // Only read raw FNames inside GUObjectArray iteration; never invoke NameText/StaticLoadObject here.
+    Each([&](void* o, int) {
+        if (At<int>(o, off::ObjectFlags) & 0x10) return;
+        if (ClassOf(o) != skillDataCls) return;
+        const RawByteArray& effects = At<RawByteArray>(o, kSkillAppliedEffects);
+        if (!effects.data || effects.num <= 0 || effects.num > 64) return;
+        for (int i = 0; i < effects.num; ++i) {
+            const uint64_t assetName = At<uint64_t>(effects.data + size_t(i) * kSoftClassPtrSize, kSoftClassAssetName);
+            if (!assetName) continue;
+            if (g_seenSkillAssets.insert(assetName).second) newAssetNames.push_back(assetName);
+        }
+    });
+
+    for (uint64_t assetName : newAssetNames) {
+        std::string name = NameText(assetName);
+        if (name.empty()) continue;
+        if (name.size() < 2 || name.compare(name.size() - 2, 2, "_C") != 0) name += "_C";
+        const std::string cdoName = "Default__" + name;
+        const uint64_t cdoHash = N(cdoName.c_str());
+        if (cdoHash) g_skillCdoNames.try_emplace(cdoHash, cdoName);
+    }
+}
+
+static bool SyncCdos(bool restoreOnly) {
+    // Prune dead CDOs
+    for (auto it = g_trackedCdos.begin(); it != g_trackedCdos.end();) {
+        if (Object(it->second.objIndex) != it->first)
+            it = g_trackedCdos.erase(it);
+        else
+            ++it;
+    }
+
+    if (g_skillCdoNames.empty()) return false;
+
+    struct FoundCdo {
+        void* obj;
+        int objIndex;
+        std::string name;
+    };
+    std::vector<FoundCdo> found;
+    Each([&](void* o, int idx) {
+        if (!(At<int>(o, off::ObjectFlags) & 0x10)) return;
+        const auto it = g_skillCdoNames.find(NameOf(o));
+        if (it != g_skillCdoNames.end()) found.push_back({o, idx, it->second});
+    });
+
+    bool anyChanged = false;
+    auto readMeta = [](const char* m, std::string& ownerOut, std::string& attrOut) {
+        const RawFString& rawName = At<RawFString>(const_cast<char*>(m), kModAttrName);
+        if (rawName.data && rawName.num > 1 && rawName.num < 256) attrOut = WideToUtf8(rawName.data, rawName.num);
+        if (attrOut.empty()) {
+            if (void* prop = At<void*>(const_cast<char*>(m), kModAttrProp))
+                attrOut = NameText(At<uint64_t>(prop, off::PropertyName));
+        }
+        if (void* owner = At<void*>(const_cast<char*>(m), kModAttrOwner)) ownerOut = NameText(NameOf(owner));
+    };
+
+    for (const auto& fc : found) {
+        auto [it, fresh] = g_trackedCdos.try_emplace(fc.obj);
+        if (fresh) it->second.Snapshot(static_cast<char*>(fc.obj), fc.objIndex, fc.name, readMeta);
+        const bool ch =
+            restoreOnly ? it->second.Restore(static_cast<char*>(fc.obj)) : it->second.Apply(static_cast<char*>(fc.obj), g_settings);
+        if (fresh || ch) anyChanged = true;
+    }
+    return anyChanged;
+}
+
+static bool ReapplyMismatchedActiveEffects() {
+    if (!g_api || g_api->joined()) return false;  // Host/server authoritative only
+    if (g_trackedCdos.empty()) return false;
+
+    const uint64_t ascCls = N("KAbilitySystemComponent");
+    void* const playerVt = Base() + off::CharVt;
+
+    struct ReapplyItem {
+        void* asc;
+        RawActiveGeHandle handle;
+        void* geClass;
+        float level;
+        std::string cdoName;
+    };
+    std::vector<ReapplyItem> todo;
+
+    Each([&](void* asc, int) {
+        if (At<int>(asc, off::ObjectFlags) & 0x10) return;
+        if (ClassOf(asc) != ascCls) return;
+        void* avatar = At<void*>(asc, kAscAvatarActor);
+        if (!avatar || At<void*>(avatar, 0) != playerVt) return;
+
+        const RawByteArray& active = At<RawByteArray>(asc, kAscActiveEffectsArray);
+        if (!active.data || active.num <= 0 || active.num > 512) return;
+
+        for (int i = 0; i < active.num; ++i) {
+            char* elem = active.data + size_t(i) * kActiveGeSize;
+            void* def = At<void*>(elem, kActiveGeDef);
+            const auto it = g_trackedCdos.find(def);
+            if (it == g_trackedCdos.end()) continue;
+            const TrackedCdo& tracked = it->second;
+            if (tracked.durationPolicy != 1 || tracked.mods.empty()) continue;  // Infinite duration only
+
+            const RawFloatArray& specMods = At<RawFloatArray>(elem, kActiveGeSpecMods);
+            if (!specMods.data || specMods.num <= 0 || specMods.num > 256) continue;
+
+            bool mismatch = false;
+            for (const auto& tm : tracked.mods) {
+                if (tm.index < specMods.num && std::fabs(specMods.data[tm.index] - tm.currentVal) > 1e-4f) {
+                    mismatch = true;
+                    break;
+                }
+            }
+            if (!mismatch) continue;
+
+            const RawActiveGeHandle handle = At<RawActiveGeHandle>(elem, kActiveGeHandle);
+            if (handle.id <= 0) continue;
+            void* geClass = At<void*>(def, off::ObjectClass);
+            if (!geClass) continue;
+            const float level = At<float>(elem, kActiveGeLevel);
+            todo.push_back({asc, handle, geClass, level, tracked.cdoName});
+        }
+    });
+
+    if (todo.empty()) return false;
+
+    const uint64_t fnRemoveName = N("RemoveActiveGameplayEffect");
+    const uint64_t fnApplyName = N("BP_ApplyGameplayEffectToSelf");
+    bool didAny = false;
+
+    for (const auto& item : todo) {
+        void* fnRemove = GameFn<void* (*)(void*, uint64_t)>(off::FindFunction)(item.asc, fnRemoveName);
+        void* fnApply = GameFn<void* (*)(void*, uint64_t)>(off::FindFunction)(item.asc, fnApplyName);
+        if (!fnRemove || !fnApply) continue;
+
+        struct {
+            RawActiveGeHandle handle;
+            int32_t stacks;
+            uint8_t ret;
+        } pRem{item.handle, 1, 0};
+        VtFn<void (*)(void*, void*, void*)>(item.asc, off::VtProcessEvent)(item.asc, fnRemove, &pRem);
+        if (!pRem.ret) continue;
+
+        struct {
+            void* geClass;
+            float level;
+            uint32_t pad0;
+            uint8_t ctx[0x18];
+            RawActiveGeHandle ret;
+        } pApp{item.geClass, item.level, 0, {}, {}};
+        VtFn<void (*)(void*, void*, void*)>(item.asc, off::VtProcessEvent)(item.asc, fnApply, &pApp);
+
+        ++g_reapplyCount;
+        didAny = true;
+        if (g_settings.logReport) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "diag: reapplied %s (handle %d -> %d, level=%.2f)", item.cdoName.c_str(),
+                          item.handle.id, pApp.ret.id, item.level);
+            Log(buf);
+        }
+    }
+    return didAny;
+}
+
+static void DumpReport(const char* reason, bool printToScreen) {
+    if (!g_api || !g_self) return;
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "diag: === skill-multiplier report (%s) ===", reason ? reason : "manual");
+    Log(buf);
+    std::snprintf(buf, sizeof(buf),
+                  "diag: config: Buff=%.2fx Debuff=%.2fx Skills=%d TrackedCDOs=%d Reapplied=%d", g_settings.buffScale,
+                  g_settings.debuffScale, static_cast<int>(g_skillCdoNames.size()),
+                  static_cast<int>(g_trackedCdos.size()), g_reapplyCount);
+    Log(buf);
+
+    for (const auto& [ptr, tracked] : g_trackedCdos) {
+        if (Object(tracked.objIndex) != ptr) continue;
+        for (const auto& tm : tracked.mods) {
+            std::snprintf(buf, sizeof(buf), "diag:   %s mod[%d] %s.%s [%s%s] op=%s %.3f -> %.3f",
+                          tracked.cdoName.c_str(), tm.index, tm.ownerName.c_str(), tm.attrName.c_str(),
+                          PolarityName(tm.polarity), tm.isInverse ? ",inv" : "", ModOpName(tm.op), tm.origVal,
+                          tm.currentVal);
+            Log(buf);
+        }
+    }
+
+    if (printToScreen) {
+        wchar_t msg[256];
+        swprintf_s(msg, L"[skill-multiplier] Buff=%.2fx Debuff=%.2fx Skills=%d CDOs=%d Reapplied=%d (see unchained.log)",
+                   g_settings.buffScale, g_settings.debuffScale, static_cast<int>(g_skillCdoNames.size()),
+                   static_cast<int>(g_trackedCdos.size()), g_reapplyCount);
+        g_api->print(g_self, msg);
+    }
+}
+
+static void SyncAll(const char* reason, bool restoreOnly = false) {
+    DiscoverSkillCdoNames();
+    const bool cdoChanged = SyncCdos(restoreOnly);
+    const bool reapplied = ReapplyMismatchedActiveEffects();
+    if (g_settings.logReport && (cdoChanged || reapplied)) DumpReport(reason, false);
+}
+
+static bool Load(const UnchainedApi* api, void* self) {
+    g_api = api;
+    g_self = self;
+    ReadSettings();
+    api->log(self, "skill-multiplier: ready");
+    return true;
+}
+
+static bool Event(int event, intptr_t arg) {
+    switch (event) {
+        case UC_ENABLE:
+            g_on = true;
+            ReadSettings();
+            SyncAll("enable");
+            break;
+        case UC_DISABLE:
+            g_on = false;
+            SyncAll("disable", true);
+            break;
+        case UC_SETTINGS:
+            ReadSettings();
+            if (g_on) {
+                SyncAll("settings");
+                if (g_settings.logReport && !g_trackedCdos.empty()) DumpReport("settings-changed", false);
+            }
+            break;
+        case UC_LEVEL:
+            g_trackedCdos.clear();
+            g_reapplyCount = 0;
+            break;
+        case UC_TICK:
+            if (g_on && !g_api->joined()) SyncAll("tick");
+            break;
+        case UC_CHAT:
+            if (g_on && arg && !_wcsicmp(reinterpret_cast<const wchar_t*>(arg), L"!skills")) {
+                SyncAll("chat");
+                DumpReport("chat:!skills", true);
+                return true;
+            }
+            break;
+        default:
+            break;
+    }
+    return false;
+}
+
+}  // namespace skill_multiplier
+
+#include "sdk/native.h"
+UNCHAINED_NATIVE(skill_multiplier)
