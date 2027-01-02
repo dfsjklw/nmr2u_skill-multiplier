@@ -527,6 +527,8 @@ static bool SyncAll(const char* reason, bool restoreOnly = false, bool forceDisc
     return false;
 }
 
+static bool HasWorld() { return !(g_api && g_api->world) || (g_api->world() != nullptr); }
+
 static bool Load(const UnchainedApi* api, void* self) {
     g_api = api;
     g_self = self;
@@ -542,7 +544,7 @@ static bool Event(int event, intptr_t arg) {
             ReadSettings();
             if (g_api->joined())
                 RestoreTrackedCdos();
-            else
+            else if (HasWorld() || !g_trackedCdos.empty())
                 SyncAll("enable", false, true);
             break;
         case UC_DISABLE:
@@ -554,7 +556,7 @@ static bool Event(int event, intptr_t arg) {
             if (g_on) {
                 if (g_api->joined()) {
                     RestoreTrackedCdos();
-                } else {
+                } else if (HasWorld() || !g_trackedCdos.empty()) {
                     const bool dumped = SyncAll("settings", false, true);
                     if (g_settings.logReport && !dumped && !g_trackedCdos.empty())
                         DumpReport("settings-changed", false);
@@ -584,9 +586,11 @@ static bool Event(int event, intptr_t arg) {
                         g_nextCfgCheck = now + 5000;
                         cfgChanged = CheckConfigFileModified();
                     }
-                    const bool dumped = SyncAll(cfgChanged ? "config.ini-changed" : "tick", false, cfgChanged);
-                    if (cfgChanged && g_settings.logReport && !dumped && !g_trackedCdos.empty())
-                        DumpReport("config.ini-changed", false);
+                    if (HasWorld() || (cfgChanged && !g_trackedCdos.empty())) {
+                        const bool dumped = SyncAll(cfgChanged ? "config.ini-changed" : "tick", false, cfgChanged);
+                        if (cfgChanged && g_settings.logReport && !dumped && !g_trackedCdos.empty())
+                            DumpReport("config.ini-changed", false);
+                    }
                 }
             }
             break;

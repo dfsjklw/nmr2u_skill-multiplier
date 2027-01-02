@@ -181,7 +181,7 @@ inline std::string FormatConfigIni(const Settings& s) {
     std::string out;
     out.reserve(1024);
     out += "; skill-multiplier configuration file (used when UseConfigFile=1 in mod settings)\n";
-    out += "; Edit values below and type !skills in chat or toggle settings to reload.\n\n";
+    out += "; Edit values below: auto-reloads within ~5s, on map change, or immediately via !skills in chat.\n\n";
     out += "[Settings]\n";
     char buf[128];
     std::snprintf(buf, sizeof(buf), "BuffMultiplier=%.2f\nDebuffMultiplier=%.2f\n\n", s.buffScale, s.debuffScale);
