@@ -44,11 +44,13 @@ static ULONGLONG g_nextTick = 0;
 static ULONGLONG g_nextDiscover = 0;
 static ULONGLONG g_nextCfgCheck = 0;
 static std::filesystem::file_time_type g_cfgMtime{};
-static bool g_hasCfgMtime = false;
+static uintmax_t g_cfgSize = 0;
+static bool g_hasCfgStat = false;
 
 static std::set<uint64_t> g_seenSkillAssets;
 static std::map<uint64_t, std::string> g_skillCdoNames;  // CDO FName -> "Default__GE_*"
 static std::map<void*, TrackedCdo> g_trackedCdos;
+static std::set<std::pair<void*, int32_t>> g_reappliedHandles;  // convergence guard against non-converging GEs
 
 static char* Base() {
     static char* b = reinterpret_cast<char*>(GetModuleHandleW(nullptr));
@@ -158,7 +160,18 @@ static bool GetConfigPath(std::filesystem::path& outPath) {
     return true;
 }
 
-static void ReadSettings() {
+static void RecordConfigStat(const std::filesystem::path& cfgPath) {
+    std::error_code ec1, ec2;
+    const auto mt = std::filesystem::last_write_time(cfgPath, ec1);
+    const auto sz = std::filesystem::file_size(cfgPath, ec2);
+    g_hasCfgStat = (!ec1 && !ec2);
+    if (g_hasCfgStat) {
+        g_cfgMtime = mt;
+        g_cfgSize = sz;
+    }
+}
+
+static bool ReadSettings(bool keepPreviousOnError = false) {
     Settings s;
     const bool wantFile = g_api->setting(g_self, "UseConfigFile", 1) != 0;
     std::filesystem::path cfgPath;
@@ -172,12 +185,14 @@ static void ReadSettings() {
                 out.write(text.data(), static_cast<std::streamsize>(text.size()));
                 out.flush();
                 g_api->log(g_self, "skill-multiplier: created default config.ini");
-                const auto mt = std::filesystem::last_write_time(cfgPath, ec);
-                g_hasCfgMtime = !ec;
-                if (!ec) g_cfgMtime = mt;
+                RecordConfigStat(cfgPath);
                 s.useConfigFile = true;
                 g_settings = s;
-                return;
+                return true;
+            }
+            if (keepPreviousOnError) {
+                g_api->log(g_self, "skill-multiplier: failed to create config.ini during reload, keeping previous settings");
+                return false;
             }
             g_api->log(g_self, "skill-multiplier: failed to create config.ini, falling back to UI settings");
         } else if (!ec && exists) {
@@ -185,38 +200,49 @@ static void ReadSettings() {
             if (in) {
                 std::ostringstream ss;
                 ss << in.rdbuf();
-                ParseConfigIni(ss.str(), s);
-                const auto mt = std::filesystem::last_write_time(cfgPath, ec);
-                g_hasCfgMtime = !ec;
-                if (!ec) g_cfgMtime = mt;
-                s.useConfigFile = true;
-                g_settings = s;
-                return;
+                if (!in.bad()) {
+                    ParseConfigIni(ss.str(), s);
+                    RecordConfigStat(cfgPath);
+                    s.useConfigFile = true;
+                    g_settings = s;
+                    return true;
+                }
+            }
+            if (keepPreviousOnError) {
+                g_api->log(g_self, "skill-multiplier: failed to open config.ini during reload, keeping previous settings");
+                return false;
             }
             g_api->log(g_self, "skill-multiplier: failed to open config.ini, falling back to UI settings");
         } else {
+            if (keepPreviousOnError) {
+                g_api->log(g_self, "skill-multiplier: failed to stat config.ini during reload, keeping previous settings");
+                return false;
+            }
             g_api->log(g_self, "skill-multiplier: failed to stat config.ini, falling back to UI settings");
         }
     }
+    if (keepPreviousOnError) return false;
     s.useConfigFile = false;
-    g_hasCfgMtime = false;
+    g_hasCfgStat = false;
     s.buffScale = static_cast<float>(g_api->setting(g_self, "BuffMultiplier", 1.0));
     s.debuffScale = static_cast<float>(g_api->setting(g_self, "DebuffMultiplier", 1.0));
     for (int i = 0; i < kDomainCount; ++i)
         s.domainScale[i] = static_cast<float>(g_api->setting(g_self, kDomains[i].key, 1.0));
     s.logReport = g_api->setting(g_self, "LogReport", 0) != 0;
     g_settings = s;
+    return true;
 }
 
 static bool CheckConfigFileModified() {
     if (!g_settings.useConfigFile) return false;
     std::filesystem::path cfgPath;
     if (!GetConfigPath(cfgPath)) return false;
-    std::error_code ec;
-    const auto mt = std::filesystem::last_write_time(cfgPath, ec);
-    if (ec) return false;
-    if (!g_hasCfgMtime || mt != g_cfgMtime) {
-        ReadSettings();
+    std::error_code ec1, ec2;
+    const auto mt = std::filesystem::last_write_time(cfgPath, ec1);
+    const auto sz = std::filesystem::file_size(cfgPath, ec2);
+    if (ec1 || ec2) return false;
+    if (!g_hasCfgStat || mt != g_cfgMtime || sz != g_cfgSize) {
+        if (!ReadSettings(true)) return false;
         g_api->log(g_self, "skill-multiplier: reloaded modified config.ini");
         return true;
     }
@@ -246,11 +272,17 @@ static bool ApplyCdos(const std::vector<FoundCdo>& found, bool restoreOnly) {
     };
 
     for (const auto& fc : found) {
+        if (restoreOnly) {
+            const auto it = g_trackedCdos.find(fc.obj);
+            if (it == g_trackedCdos.end() || it->second.objIndex != fc.objIndex) continue;
+            if (it->second.Restore(static_cast<char*>(fc.obj))) anyChanged = true;
+            continue;
+        }
         auto [it, fresh] = g_trackedCdos.try_emplace(fc.obj);
-        if (fresh) it->second.Snapshot(static_cast<char*>(fc.obj), fc.objIndex, fc.name, readMeta);
-        const bool ch = restoreOnly ? it->second.Restore(static_cast<char*>(fc.obj))
-                                    : it->second.Apply(static_cast<char*>(fc.obj), g_settings);
-        if (fresh || ch) anyChanged = true;
+        const bool reused = !fresh && (it->second.objIndex != fc.objIndex);
+        if (fresh || reused) it->second.Snapshot(static_cast<char*>(fc.obj), fc.objIndex, fc.name, readMeta);
+        const bool ch = it->second.Apply(static_cast<char*>(fc.obj), g_settings);
+        if (fresh || reused || ch) anyChanged = true;
     }
     return anyChanged;
 }
@@ -305,6 +337,7 @@ static bool ReapplyOnAscs(const std::vector<void*>& playerAscs) {
 
             const RawActiveGeHandle handle = At<RawActiveGeHandle>(elem, kActiveGeHandle);
             if (handle.id <= 0) continue;
+            if (g_reappliedHandles.count({asc, handle.id}) != 0) continue;
             void* geClass = At<void*>(def, off::ObjectClass);
             if (!geClass) continue;
             const float level = At<float>(elem, kActiveGeLevel);
@@ -329,7 +362,10 @@ static bool ReapplyOnAscs(const std::vector<void*>& playerAscs) {
             uint8_t ret;
         } pRem{item.handle, 1, 0};
         VtFn<void (*)(void*, void*, void*)>(item.asc, off::VtProcessEvent)(item.asc, fnRemove, &pRem);
-        if (!pRem.ret) continue;
+        if (!pRem.ret) {
+            g_reappliedHandles.insert({item.asc, item.handle.id});
+            continue;
+        }
 
         struct {
             void* geClass;
@@ -339,6 +375,7 @@ static bool ReapplyOnAscs(const std::vector<void*>& playerAscs) {
             RawActiveGeHandle ret;
         } pApp{item.geClass, item.level, 0, {}, {}};
         VtFn<void (*)(void*, void*, void*)>(item.asc, off::VtProcessEvent)(item.asc, fnApply, &pApp);
+        if (pApp.ret.id > 0) g_reappliedHandles.insert({item.asc, pApp.ret.id});
 
         ++g_reapplyCount;
         didAny = true;
@@ -519,6 +556,7 @@ static bool SyncAll(const char* reason, bool restoreOnly = false, bool forceDisc
     }
 
     const bool cdoChanged = ApplyCdos(foundCdos, restoreOnly);
+    if (cdoChanged || restoreOnly) g_reappliedHandles.clear();
     const bool reapplied = collectAscs ? ReapplyOnAscs(playerAscs) : false;
     if (g_settings.logReport && (cdoChanged || reapplied)) {
         DumpReport(reason, false);
@@ -549,7 +587,8 @@ static bool Event(int event, intptr_t arg) {
             break;
         case UC_DISABLE:
             g_on = false;
-            SyncAll("disable", true, false);
+            g_reappliedHandles.clear();
+            if (!g_trackedCdos.empty()) SyncAll("disable", true, false);
             break;
         case UC_SETTINGS:
             ReadSettings();
@@ -567,6 +606,7 @@ static bool Event(int event, intptr_t arg) {
             // Always restore surviving CDOs before clearing snapshots so map transitions never compound scaling.
             if (!g_trackedCdos.empty()) RestoreTrackedCdos();
             g_trackedCdos.clear();
+            g_reappliedHandles.clear();
             g_reapplyCount = 0;
             g_nextTick = 0;
             g_nextDiscover = 0;
